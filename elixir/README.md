@@ -293,6 +293,78 @@ codex:
 - `gitlab_api` forwards raw GitLab REST requests with host-side auth and keeps configured tracker
   credentials and provider authentication aliases out of the Codex child.
 
+## Session console
+
+This fork adds a single-operator view at `/sessions`. The operations dashboard stays at
+`/`. Select a run to see the issue description, visible agent messages, plans, terminal
+output and per-turn diffs. Terminal output is read-only. Follow-ups target the active
+turn, and history stays readable after the worker exits.
+
+### Try it without an account
+
+From the `elixir` directory with the versions in `mise.toml` installed, choose either demo.
+
+- **Offline preview** — Run `elixir scripts/export_console.exs` and open
+  `Symphony-Demo.html` in a browser. The same interface runs against an in-page
+  simulation. Select **Refresh search index** to try an approval. Reset reloads all examples.
+- **Full local stack** — Run `mix setup`, then `mix run --no-start scripts/console_demo.exs`
+  with Python 3 on PATH. Use the loopback URL, username and random password printed by
+  the process. Five local protocol fixtures talk to the actual scheduler, LiveView
+  and Codex client. Steer DEMO-1, approve DEMO-2, decline DEMO-3 and interrupt DEMO-4.
+  Refresh to check history. Stop the process with Ctrl+C. Disposable workspaces and logs
+  stay in the printed temporary directory.
+
+Neither demo calls a model, modifies a tracker or executes commands entered in the UI.
+
+### Enable on a trusted host
+
+Build this branch with `mix setup && mix build`. Use your own reviewed workflow. To receive
+interactive requests, set `codex.approval_policy` to `on-request` in that workflow. The
+upstream example uses `never`, which auto-approves eligible actions even with the console
+open. The console does not override that policy or change the sandbox.
+
+Set a unique random password in the service environment. For a one-off local run in Bash:
+
+```bash
+read -rsp 'Operator password (20+ bytes): ' SYMPHONY_CONSOLE_PASSWORD
+echo
+export SYMPHONY_CONSOLE_PASSWORD
+# Optional, in a trusted private directory outside repositories and worker workspaces.
+export SYMPHONY_CONSOLE_HISTORY="$HOME/.local/state/symphony/history.json"
+./bin/symphony --port 4000 \
+  --i-understand-that-this-will-be-running-without-the-usual-guardrails \
+  /absolute/path/to/WORKFLOW.md
+```
+
+Visit [the console](http://127.0.0.1:4000/sessions) as `operator`. When enabled, HTTP Basic
+authentication covers the entire endpoint, including the JSON API. Console startup requires
+a port and a loopback bind. Use an SSH tunnel such as `ssh -N -L 4000:127.0.0.1:4000 user@host`
+to reach a VM. Keep this service private. Basic authentication sends credentials over HTTP
+and assumes a trusted loopback or tunnel. Any authenticated operator can act on all sessions.
+Restart the service to change settings. Without the password the original monitoring routes
+remain unchanged and console capture is off.
+
+### Control and recovery
+
+- A follow-up is acknowledged only when Codex accepts it for the same turn. If a reply
+  times out, check the conversation before retrying. The UI never executes free-form shell input.
+- Command and file requests support one-time approval or decline under `on-request`,
+  `on-failure` or `untrusted`. Unsupported requests, missing file grant roots and unsafe
+  or truncated approval descriptions block the run. Normal silence and stall limits apply.
+- Interrupt stops the current run and holds the issue in Symphony's in-memory blocked set.
+  Existing edits stay in the workspace. To dispatch again, move the issue out of active
+  routing, allow a poll, then re-enable it. Restarting the scheduler clears the hold.
+  Move a stopped issue out of scope before a restart if it must stay stopped.
+- The console sends changed runs about every 750 ms. It keeps up to 32 runs, favouring
+  active workers, 128 events or 128 KiB per run, and 16 KiB per text field. Keep concurrency
+  within that limit. Diffs reflect Codex's turn notifications and may omit edits made by
+  shell tools. Check the final Git diff before merging.
+- Optional JSON history is replaced atomically about once per second with file mode 0600.
+  Interrupted runs restore as stopped. This snapshot is not a recovery mechanism for running
+  processes. It contains code and conversation text. Redaction is best effort. Restrict access
+  to the host, workspace, snapshots and original Symphony logs. Use a dedicated history path
+  per service and delete it with the service stopped to clear saved history.
+
 ## Web dashboard
 
 The observability UI now runs on a minimal Phoenix stack:

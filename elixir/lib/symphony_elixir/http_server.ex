@@ -24,9 +24,11 @@ defmodule SymphonyElixir.HttpServer do
         orchestrator = Keyword.get(opts, :orchestrator, Orchestrator)
         snapshot_timeout_ms = Keyword.get(opts, :snapshot_timeout_ms, 15_000)
 
-        with {:ok, ip} <- parse_host(host) do
+        with {:ok, ip} <- parse_host(host),
+             :ok <- validate_console_bind(ip) do
           endpoint_opts = [
             server: true,
+            check_origin: if(Config.console_password(), do: :conn, else: false),
             http: [ip: ip, port: port],
             url: [host: normalize_host(host)],
             orchestrator: orchestrator,
@@ -44,7 +46,7 @@ defmodule SymphonyElixir.HttpServer do
         end
 
       _ ->
-        :ignore
+        if Config.console_password(), do: {:error, :console_requires_port}, else: :ignore
     end
   end
 
@@ -59,6 +61,9 @@ defmodule SymphonyElixir.HttpServer do
   catch
     :exit, _reason -> nil
   end
+
+  defp validate_console_bind(ip) when ip in [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}], do: :ok
+  defp validate_console_bind(_ip), do: if(Config.console_password(), do: {:error, :console_requires_loopback}, else: :ok)
 
   defp parse_host({_, _, _, _} = ip), do: {:ok, ip}
   defp parse_host({_, _, _, _, _, _, _, _} = ip), do: {:ok, ip}

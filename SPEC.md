@@ -1074,6 +1074,16 @@ Policy requirements:
   implementation MAY either satisfy them, surface them to an operator, auto-resolve them, or
   fail the run according to its documented policy.
 
+Optional single-operator console in the Elixir implementation:
+
+- When enabled, limit access to authenticated local operators. Scope steering and interruption
+  to a worker run and turn. Scope approval to a single outstanding request.
+- Keep the worker as the sole reader of the app-server stream. Preserve notifications during
+  operator commands. Refuse stale or ambiguous requests and retain existing sandbox policy.
+- An operator interruption holds the issue using the same in-memory lifecycle as blocked
+  issues. A saved transcript grants no ability to act on a later worker.
+- See [the implementation guide](elixir/README.md#session-console) for retention and startup settings.
+
 Example high-trust behavior:
 
 - Auto-approve command execution approvals for the session.
