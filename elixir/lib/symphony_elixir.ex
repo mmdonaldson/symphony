@@ -35,11 +35,15 @@ defmodule SymphonyElixir.Application do
   def start_runtime do
     :ok = SymphonyElixir.LogFile.configure()
 
+    history = SymphonyElixir.Config.prepare_console!()
+
     children = [
       {Phoenix.PubSub, name: SymphonyElixir.PubSub},
       SymphonyElixir.WorkflowStore,
-      SymphonyElixir.AgentRuntimeSupervisor,
+      {SymphonyElixir.SessionHistory, history},
+      SymphonyElixir.SessionControl,
       SymphonyElixir.HttpServer,
+      SymphonyElixir.AgentRuntimeSupervisor,
       SymphonyElixir.StatusDashboard
     ]
 

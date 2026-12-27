@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SessionControl, SSH}
 
   @initialize_id 1
   @thread_start_id 2
@@ -107,7 +107,17 @@ defmodule SymphonyElixir.Codex.AppServer do
           metadata
         )
 
-        case await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
+        control = SessionControl.open(opts[:run_id], thread_id, turn_id, approval_policy)
+
+        outcome =
+          try do
+            timeout_ms = Config.settings!().codex.turn_timeout_ms
+            receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests, control)
+          after
+            SessionControl.close(control)
+          end
+
+        case outcome do
           {:ok, result} ->
             Logger.info("Codex session completed for #{issue_context(issue)} session_id=#{session_id}")
 
@@ -124,7 +134,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
             emit_message(
               on_message,
-              :turn_ended_with_error,
+              error_event(control.id, reason),
               %{
                 session_id: session_id,
                 reason: reason
@@ -141,6 +151,12 @@ defmodule SymphonyElixir.Codex.AppServer do
         {:error, reason}
     end
   end
+
+  # Keep the terminal event actionable for the orchestrator's retry policy.
+  defp error_event(nil, _reason), do: :turn_ended_with_error
+  defp error_event(_, :operator_stopped), do: :operator_stopped
+  defp error_event(_, {event, _}) when event in [:approval_required, :turn_input_required], do: event
+  defp error_event(_, _), do: :turn_ended_with_error
 
   @spec stop_session(session()) :: :ok
   def stop_session(%{port: port}) when is_port(port) do
@@ -365,48 +381,52 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
-    receive_loop(
-      port,
-      on_message,
-      Config.settings!().codex.turn_timeout_ms,
-      "",
-      tool_executor,
-      auto_approve_requests
-    )
-  end
+  # Keep one reader for all notifications and JSON-RPC replies. A nested
+  # await_response during steering would lose interleaved stream updates.
+  defp receive_loop(port, on_message, timeout_ms, pending_line, tool_executor, auto_approve_requests, control) do
+    result =
+      receive do
+        {^port, {:data, {:eol, chunk}}} ->
+          data = pending_line <> to_string(chunk)
+          handle_incoming(port, on_message, data, tool_executor, auto_approve_requests, control)
 
-  defp receive_loop(port, on_message, timeout_ms, pending_line, tool_executor, auto_approve_requests) do
-    receive do
-      {^port, {:data, {:eol, chunk}}} ->
-        complete_line = pending_line <> to_string(chunk)
-        handle_incoming(port, on_message, complete_line, timeout_ms, tool_executor, auto_approve_requests)
+        {^port, {:data, {:noeol, chunk}}} ->
+          {:continue, pending_line <> to_string(chunk), control}
 
-      {^port, {:data, {:noeol, chunk}}} ->
-        receive_loop(
-          port,
-          on_message,
-          timeout_ms,
-          pending_line <> to_string(chunk),
-          tool_executor,
-          auto_approve_requests
-        )
+        {^port, {:exit_status, status}} ->
+          {:error, {:port_exit, status}}
 
-      {^port, {:exit_status, status}} ->
-        {:error, {:port_exit, status}}
-    after
-      timeout_ms ->
-        {:error, :turn_timeout}
+        {:"$gen_call", from, {SessionControl, _, _, _, _, _} = action} ->
+          next = SessionControl.handle(control, from, action, &send_message(port, &1))
+          {:continue, pending_line, next}
+
+        {:control_timeout, id} ->
+          case SessionControl.timeout(control, id) do
+            :stop -> {:error, :operator_stopped}
+            next -> {:continue, pending_line, next}
+          end
+      after
+        timeout_ms ->
+          {:error, :turn_timeout}
+      end
+
+    case result do
+      {:continue, partial, next} ->
+        receive_loop(port, on_message, timeout_ms, partial, tool_executor, auto_approve_requests, next)
+
+      final ->
+        SessionControl.outcome(control, final)
     end
   end
 
-  defp handle_incoming(port, on_message, data, timeout_ms, tool_executor, auto_approve_requests) do
+  defp handle_incoming(port, on_message, data, tool_executor, auto_approve_requests, control) do
     payload_string = to_string(data)
 
     case Jason.decode(payload_string) do
       {:ok, %{"method" => "turn/completed"} = payload} ->
         emit_turn_event(on_message, :turn_completed, payload, payload_string, port, payload)
-        {:ok, :turn_completed}
+
+        turn_result(control.id, payload)
 
       {:ok, %{"method" => "turn/failed", "params" => _} = payload} ->
         emit_turn_event(
@@ -440,9 +460,9 @@ defmodule SymphonyElixir.Codex.AppServer do
           payload,
           payload_string,
           method,
-          timeout_ms,
           tool_executor,
-          auto_approve_requests
+          auto_approve_requests,
+          control
         )
 
       {:ok, payload} ->
@@ -456,7 +476,7 @@ defmodule SymphonyElixir.Codex.AppServer do
           metadata_from_message(port, payload)
         )
 
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        {:continue, "", SessionControl.response(control, payload)}
 
       {:error, _reason} ->
         log_non_json_stream_line(payload_string, "turn stream")
@@ -473,9 +493,14 @@ defmodule SymphonyElixir.Codex.AppServer do
           )
         end
 
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        {:continue, "", control}
     end
   end
+
+  defp turn_result(nil, _), do: {:ok, :turn_completed}
+  defp turn_result(_, %{"params" => %{"turn" => %{"status" => "interrupted"}}}), do: {:error, :operator_stopped}
+  defp turn_result(_, %{"params" => %{"turn" => %{"status" => "failed"}}}), do: {:error, :turn_failed}
+  defp turn_result(_, _), do: {:ok, :turn_completed}
 
   defp emit_turn_event(on_message, event, payload, payload_string, port, payload_details) do
     emit_message(
@@ -496,9 +521,9 @@ defmodule SymphonyElixir.Codex.AppServer do
          payload,
          payload_string,
          method,
-         timeout_ms,
          tool_executor,
-         auto_approve_requests
+         auto_approve_requests,
+         control
        ) do
     metadata = metadata_from_message(port, payload)
 
@@ -523,17 +548,21 @@ defmodule SymphonyElixir.Codex.AppServer do
         {:error, {:turn_input_required, payload}}
 
       :approved ->
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        {:continue, "", control}
 
       :approval_required ->
-        emit_message(
-          on_message,
-          :approval_required,
-          %{payload: payload, raw: payload_string},
-          metadata
-        )
+        case SessionControl.request(control, payload) do
+          {:ok, next} ->
+            emit_message(on_message, :approval_required, %{payload: %{"method" => method}}, metadata)
+            {:continue, "", next}
 
-        {:error, {:approval_required, payload}}
+          :blocked when is_binary(control.id) ->
+            {:error, {:approval_required, %{"method" => method}}}
+
+          :blocked ->
+            emit_message(on_message, :approval_required, %{payload: payload, raw: payload_string}, metadata)
+            {:error, {:approval_required, payload}}
+        end
 
       :unhandled ->
         if needs_input?(method, payload) do
@@ -557,10 +586,16 @@ defmodule SymphonyElixir.Codex.AppServer do
           )
 
           Logger.debug("Codex notification: #{inspect(method)}")
-          receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+          {:continue, "", handle_notification(control, payload)}
         end
     end
   end
+
+  defp handle_notification(control, %{"method" => "serverRequest/resolved", "params" => params}) do
+    SessionControl.resolved(control, params)
+  end
+
+  defp handle_notification(control, _), do: control
 
   defp maybe_handle_approval_request(
          port,

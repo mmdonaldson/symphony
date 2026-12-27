@@ -77,6 +77,24 @@ defmodule SymphonyElixir.Config do
     end
   end
 
+  @doc "Read startup-only operator settings before launching any workers or hooks."
+  @spec prepare_console!() :: keyword()
+  def prepare_console! do
+    password = System.get_env("SYMPHONY_CONSOLE_PASSWORD") || console_password()
+    System.delete_env("SYMPHONY_CONSOLE_PASSWORD")
+
+    if password && byte_size(String.trim(password)) < 20 do
+      raise ArgumentError, "SYMPHONY_CONSOLE_PASSWORD must contain at least 20 bytes"
+    end
+
+    Application.put_env(:symphony_elixir, :console_password, password)
+    path = System.get_env("SYMPHONY_CONSOLE_HISTORY")
+    if password && path, do: [path: Path.expand(path)], else: []
+  end
+
+  @spec console_password() :: String.t() | nil
+  def console_password, do: Application.get_env(:symphony_elixir, :console_password)
+
   @spec server_port() :: non_neg_integer() | nil
   def server_port do
     case Application.get_env(:symphony_elixir, :server_port_override) do

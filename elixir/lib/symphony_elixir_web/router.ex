@@ -26,6 +26,10 @@ defmodule SymphonyElixirWeb.Router do
     pipe_through(:browser)
 
     live("/", DashboardLive, :index)
+
+    live_session :sessions, root_layout: {SymphonyElixirWeb.Layouts, :console} do
+      live("/sessions", ConsoleLive, :index)
+    end
   end
 
   scope "/", SymphonyElixirWeb do

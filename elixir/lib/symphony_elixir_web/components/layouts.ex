@@ -50,6 +50,35 @@ defmodule SymphonyElixirWeb.Layouts do
     """
   end
 
+  @console_dir Path.expand("../../../priv/console", __DIR__)
+  @external_resource Path.join(@console_dir, "console.css")
+  @external_resource Path.join(@console_dir, "console.js")
+  @external_resource Path.join(@console_dir, "live.js")
+  @style File.read!(Path.join(@console_dir, "console.css"))
+  @script File.read!(Path.join(@console_dir, "console.js")) <> "\n" <> File.read!(Path.join(@console_dir, "live.js"))
+
+  @spec console(map()) :: Phoenix.LiveView.Rendered.t()
+  def console(assigns) do
+    assigns = assign(assigns, style: @style, script: @script, csrf_token: Plug.CSRFProtection.get_csrf_token())
+
+    ~H"""
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="csrf-token" content={@csrf_token} />
+        <title>Sessions · Symphony</title>
+        <style><%= Phoenix.HTML.raw(@style) %></style>
+        <script defer src="/vendor/phoenix/phoenix.js"></script>
+        <script defer src="/vendor/phoenix_live_view/phoenix_live_view.js"></script>
+        <script><%= Phoenix.HTML.raw(@script) %></script>
+      </head>
+      <body>{@inner_content}</body>
+    </html>
+    """
+  end
+
   @spec app(map()) :: Phoenix.LiveView.Rendered.t()
   def app(assigns) do
     ~H"""

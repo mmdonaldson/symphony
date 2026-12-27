@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, SessionControl, SessionHistory, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -53,6 +53,8 @@ defmodule SymphonyElixir.Orchestrator do
 
   @impl true
   def init(opts) do
+    if Keyword.get(opts, :name, __MODULE__) == __MODULE__, do: SessionHistory.stop_running()
+
     case Config.settings() do
       {:ok, config} ->
         now_ms = System.monotonic_time(:millisecond)
@@ -173,6 +175,7 @@ defmodule SymphonyElixir.Orchestrator do
         {:noreply, state}
 
       running_entry ->
+        if id = Map.get(running_entry, :run_id), do: SessionHistory.record(id, update)
         {updated_running_entry, token_delta} = integrate_codex_update(running_entry, update)
 
         state =
@@ -205,10 +208,21 @@ defmodule SymphonyElixir.Orchestrator do
     {:noreply, state}
   end
 
+  defp finish_session(entry, status) do
+    if id = Map.get(entry, :run_id), do: SessionHistory.finish(id, status)
+    :ok
+  end
+
+  defp handle_agent_down({:shutdown, :operator_stopped}, state, issue_id, entry, _session_id) do
+    finish_session(entry, "stopped")
+    block_issue_from_entry(state, issue_id, entry, "Interrupted by operator")
+  end
+
   defp handle_agent_down(:normal, state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, :normal)
     else
+      finish_session(running_entry, "completed")
       Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
 
       state
@@ -227,11 +241,13 @@ defmodule SymphonyElixir.Orchestrator do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, reason)
     else
+      finish_session(running_entry, "failed")
       retry_agent_down(state, issue_id, running_entry, session_id, reason)
     end
   end
 
   defp block_input_required_agent_down(state, issue_id, running_entry, session_id, reason) do
+    finish_session(running_entry, "blocked")
     error = blocker_error(running_entry, "agent exited: #{inspect(reason)}")
 
     Logger.warning("Agent task blocked for issue_id=#{issue_id} issue_identifier=#{running_entry.identifier} session_id=#{session_id}: #{error}")
@@ -560,6 +576,7 @@ defmodule SymphonyElixir.Orchestrator do
         state = record_session_completion_totals(state, running_entry)
 
         stop_running_task(pid, ref, state.task_supervisor)
+        finish_session(running_entry, "stopped")
 
         if cleanup_workspace do
           cleanup_issue_workspace(Map.get(running_entry, :issue, identifier), running_entry)
@@ -612,7 +629,7 @@ defmodule SymphonyElixir.Orchestrator do
       identifier = Map.get(running_entry, :identifier, issue_id)
       session_id = running_entry_session_id(running_entry)
 
-      if input_required_blocker?(running_entry) do
+      if input_required_blocker?(running_entry) or pending_approval?(running_entry) do
         error = blocker_error(running_entry, "stalled for #{elapsed_ms}ms after Codex requested operator input")
 
         Logger.warning("Issue blocked: issue_id=#{issue_id} issue_identifier=#{identifier} session_id=#{session_id} elapsed_ms=#{elapsed_ms}; #{error}")
@@ -656,6 +673,9 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp last_activity_timestamp(_running_entry), do: nil
 
+  defp pending_approval?(%{run_id: id}) when is_binary(id), do: not is_nil(SessionControl.state(id).approval)
+  defp pending_approval?(_entry), do: false
+
   defp input_required_blocker?(running_entry) when is_map(running_entry) do
     Map.get(running_entry, :last_codex_event) in [:turn_input_required, :approval_required] or
       not is_nil(input_required_completion_outcome(Map.get(running_entry, :completion))) or
@@ -693,8 +713,6 @@ defmodule SymphonyElixir.Orchestrator do
       codex_message_blocker_error(Map.get(running_entry, :last_codex_message)) ||
       fallback
   end
-
-  defp blocker_error(_running_entry, fallback), do: fallback
 
   defp codex_event_blocker_error(:turn_input_required), do: "codex turn requires operator input"
   defp codex_event_blocker_error(:approval_required), do: "codex turn requires approval"
@@ -745,6 +763,8 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp stop_and_block_issue(%State{} = state, issue_id, running_entry, error) do
+    finish_session(running_entry, "blocked")
+
     stop_running_task(
       Map.get(running_entry, :pid),
       Map.get(running_entry, :ref),
@@ -951,17 +971,22 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host) do
+    run_id = if Config.console_password(), do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
-           AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
+           AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host, run_id: run_id)
          end) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
+
+        if run_id, do: SessionHistory.start_run(run_id, issue.identifier, issue.title, issue.description || issue.title)
 
         Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
 
         running =
           Map.put(state.running, issue.id, %{
             pid: pid,
+            run_id: run_id,
             ref: ref,
             identifier: issue.identifier,
             issue: issue,
@@ -1686,7 +1711,6 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp extract_token_delta(running_entry, %{event: _, timestamp: _} = update) do
-    running_entry = running_entry || %{}
     usage = extract_token_usage(update)
 
     {

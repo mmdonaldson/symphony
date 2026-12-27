@@ -16,6 +16,7 @@ defmodule SymphonyElixirWeb.Endpoint do
     longpoll: false
   )
 
+  plug(:authenticate_console)
   plug(Plug.RequestId)
   plug(Plug.Telemetry, event_prefix: [:phoenix, :endpoint])
 
@@ -29,4 +30,11 @@ defmodule SymphonyElixirWeb.Endpoint do
   plug(Plug.Head)
   plug(Plug.Session, @session_options)
   plug(SymphonyElixirWeb.Router)
+
+  defp authenticate_console(conn, _opts) do
+    case SymphonyElixir.Config.console_password() do
+      nil -> conn
+      password -> Plug.BasicAuth.basic_auth(conn, username: "operator", password: password)
+    end
+  end
 end

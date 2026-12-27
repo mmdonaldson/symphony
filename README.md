@@ -10,6 +10,12 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 > [!WARNING]
 > Symphony is a low-key engineering preview for testing in trusted environments.
 
+## Session console in this fork
+
+The [optional session console](elixir/README.md#session-console) shows work across Codex
+sessions and lets a single operator steer, interrupt and review approval requests. Try
+the offline preview or five local simulated workers before connecting a tracker.
+
 ## Running Symphony
 
 ### Requirements
